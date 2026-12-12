@@ -1,1 +1,3 @@
-Flask==3.1.1\ngunicorn==23.0.0\nwebsocket-client==1.8.0\n
+Flask==3.1.1
+gunicorn==23.0.0
+websocket-client==1.8.0
