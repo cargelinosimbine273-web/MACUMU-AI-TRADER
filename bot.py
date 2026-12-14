@@ -1,5 +1,4 @@
-import os, json, time, math, logging, urllib.request
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import os, json, time, math, logging, urllib.request, threading
 from datetime import datetime, timezone
 from flask import Flask, request, jsonify
 from websocket import create_connection
@@ -13,6 +12,13 @@ WS = "wss://api.derivws.com/trading/v1/options/ws/public"
 TIMEFRAMES = ("M1", "M5", "M15", "M30", "H1")
 PAGE_SIZE = 8
 GRANULARITIES = {"M1": 60, "M5": 300, "M15": 900, "M30": 1800, "H1": 3600}
+
+# Evita pedidos simultâneos e reutiliza temporariamente velas recentes.
+DERIV_REQUEST_LOCK = threading.Lock()
+CANDLE_CACHE = {}
+CANDLE_CACHE_LOCK = threading.Lock()
+CACHE_TTL = {"M1": 20, "M5": 30, "M15": 45, "M30": 60, "H1": 60}
+MULTI_REQUEST_PAUSE = 1.5
 
 
 def tg(method, data=None):
@@ -42,24 +48,26 @@ def answer_callback(callback_id):
 
 
 def deriv(data):
-    deadline = time.monotonic() + 25
-    ws = create_connection(WS, timeout=25)
-    try:
-        ws.send(json.dumps(data))
-        while time.monotonic() < deadline:
-            ws.settimeout(max(1, deadline - time.monotonic()))
-            try:
-                result = json.loads(ws.recv())
-            except Exception as exc:
-                raise RuntimeError("Tempo esgotado na consulta à Deriv.") from exc
-            if result.get("error"):
-                raise RuntimeError(result["error"].get("message", "Erro da Deriv"))
-            if result.get("req_id") == data.get("req_id"):
-                return result
-        raise RuntimeError("A Deriv não respondeu a tempo.")
-    finally:
-        try: ws.close()
-        except Exception: pass
+    # Uma ligação de cada vez reduz picos de pedidos ao endpoint público.
+    with DERIV_REQUEST_LOCK:
+        deadline = time.monotonic() + 25
+        ws = create_connection(WS, timeout=25)
+        try:
+            ws.send(json.dumps(data))
+            while time.monotonic() < deadline:
+                ws.settimeout(max(1, deadline - time.monotonic()))
+                try:
+                    result = json.loads(ws.recv())
+                except Exception as exc:
+                    raise RuntimeError("Tempo esgotado na consulta à Deriv.") from exc
+                if result.get("error"):
+                    raise RuntimeError(result["error"].get("message", "Erro da Deriv"))
+                if result.get("req_id") == data.get("req_id"):
+                    return result
+            raise RuntimeError("A Deriv não respondeu a tempo.")
+        finally:
+            try: ws.close()
+            except Exception: pass
 
 
 def symbols():
@@ -74,10 +82,35 @@ def symbols():
     return sorted(dict(found).items(), key=lambda x: x[1].lower())
 
 
-def get_candle_data(symbol, timeframe):
-    if timeframe not in GRANULARITIES: raise ValueError("Temporalidade inválida.")
+def get_candle_data(symbol, timeframe, force_refresh=False):
+    if timeframe not in GRANULARITIES:
+        raise ValueError("Temporalidade inválida.")
+    cache_key = (symbol, timeframe)
+    now_mono = time.monotonic()
+    if not force_refresh:
+        with CANDLE_CACHE_LOCK:
+            cached = CANDLE_CACHE.get(cache_key)
+            if cached and now_mono - cached["stored"] <= CACHE_TTL[timeframe]:
+                # Devolve cópias para evitar alterações acidentais ao cache.
+                return [dict(c) for c in cached["candles"]], dict(cached["stats"])
+
     gran = GRANULARITIES[timeframe]
-    response = deriv({"ticks_history": symbol, "count": 150, "end": "latest", "style": "candles", "granularity": gran, "req_id": 102})
+    request_data = {"ticks_history": symbol, "count": 150, "end": "latest",
+                    "style": "candles", "granularity": gran, "req_id": 102}
+    response = None
+    for attempt in range(3):
+        try:
+            response = deriv(request_data)
+            break
+        except RuntimeError as exc:
+            message = str(exc).lower()
+            limited = "rate limit" in message or "too many" in message or "429" in message
+            if not limited or attempt == 2:
+                raise
+            wait_seconds = 3 * (attempt + 1)
+            logging.warning("Limite da Deriv em %s/%s; nova tentativa em %ss.", timeframe, symbol, wait_seconds)
+            time.sleep(wait_seconds)
+
     raw, now = response.get("candles") or [], int(time.time())
     valid, seen = [], set()
     invalid = duplicates = open_count = 0
@@ -85,18 +118,27 @@ def get_candle_data(symbol, timeframe):
         try:
             epoch = int(item["epoch"])
             o, h, low, c = (float(item[k]) for k in ("open", "high", "low", "close"))
-            if epoch <= 0 or not all(math.isfinite(v) and v > 0 for v in (o, h, low, c)): raise ValueError("OHLC inválido")
-            if h < max(o, c, low) or low > min(o, c, h): raise ValueError("OHLC inconsistente")
+            if epoch <= 0 or not all(math.isfinite(v) and v > 0 for v in (o, h, low, c)):
+                raise ValueError("OHLC inválido")
+            if h < max(o, c, low) or low > min(o, c, h):
+                raise ValueError("OHLC inconsistente")
             if epoch in seen:
-                duplicates += 1; continue
+                duplicates += 1
+                continue
             seen.add(epoch)
             if epoch + gran > now - 2:
-                open_count += 1; continue
+                open_count += 1
+                continue
             valid.append({"epoch": epoch, "open": o, "high": h, "low": low, "close": c})
-        except (KeyError, TypeError, ValueError, OverflowError): invalid += 1
+        except (KeyError, TypeError, ValueError, OverflowError):
+            invalid += 1
     valid.sort(key=lambda x: x["epoch"])
-    return valid, {"received": len(raw), "closed_valid": len(valid), "open_excluded": open_count,
-                   "invalid": invalid, "duplicates": duplicates, "granularity": gran}
+    stats = {"received": len(raw), "closed_valid": len(valid), "open_excluded": open_count,
+             "invalid": invalid, "duplicates": duplicates, "granularity": gran}
+    with CANDLE_CACHE_LOCK:
+        CANDLE_CACHE[cache_key] = {"stored": time.monotonic(),
+                                   "candles": [dict(c) for c in valid], "stats": dict(stats)}
+    return valid, stats
 
 
 def ema(values, period):
@@ -299,36 +341,36 @@ def analyse(symbol, timeframe):
 
 
 def analyse_multi_timeframe(symbol):
-    """Consulta os cinco períodos em paralelo; não altera os critérios do sinal individual."""
+    """Consulta períodos sequencialmente, com pausa e cache; critérios individuais preservados."""
     results = {}
     errors = {}
-    with ThreadPoolExecutor(max_workers=5) as pool:
-        futures = {pool.submit(get_candle_data, symbol, tf): tf for tf in TIMEFRAMES}
-        for future in as_completed(futures):
-            tf = futures[future]
-            try:
-                cs, stats = future.result()
-                if len(cs) < 60:
-                    errors[tf] = f"histórico insuficiente ({len(cs)} velas válidas)"
-                    continue
-                v = indicator_snapshot(cs)
-                diff, rsi = v["diff"], v["rsi"]
-                if diff > 0.025 and 52 <= rsi <= 68:
-                    decision = "RISE"
-                elif diff < -0.025 and 32 <= rsi <= 48:
-                    decision = "FALL"
-                else:
-                    decision = "WAIT"
-                results[tf] = {"decision": decision, "adx": v["adx_value"],
-                    "diff": diff, "rsi": rsi, "plus": v["plus_di"], "minus": v["minus_di"],
-                    "hist": v["histogram"], "ema": (v["e9"], v["e21"], v["e50"])}
-            except Exception as exc:
-                logging.warning("Falha multitemporal %s: %s", tf, exc)
-                errors[tf] = "consulta indisponível"
+    order = ("H1", "M30", "M15", "M5", "M1")
+    for index, tf in enumerate(order):
+        try:
+            # A pausa evita rajadas de cinco pedidos consecutivos.
+            if index:
+                time.sleep(MULTI_REQUEST_PAUSE)
+            cs, stats = get_candle_data(symbol, tf)
+            if len(cs) < 60:
+                errors[tf] = f"histórico insuficiente ({len(cs)} velas válidas)"
+                continue
+            v = indicator_snapshot(cs)
+            diff, rsi = v["diff"], v["rsi"]
+            if diff > 0.025 and 52 <= rsi <= 68:
+                decision = "RISE"
+            elif diff < -0.025 and 32 <= rsi <= 48:
+                decision = "FALL"
+            else:
+                decision = "WAIT"
+            results[tf] = {"decision": decision, "adx": v["adx_value"],
+                "diff": diff, "rsi": rsi, "plus": v["plus_di"], "minus": v["minus_di"],
+                "hist": v["histogram"], "ema": (v["e9"], v["e21"], v["e50"])}
+        except Exception as exc:
+            logging.warning("Falha multitemporal %s: %s", tf, exc)
+            errors[tf] = "limite de pedidos da Deriv" if "rate limit" in str(exc).lower() else "consulta indisponível"
     if not results:
         raise RuntimeError("Não foi possível obter dados suficientes em nenhuma temporalidade.")
 
-    order = ("H1", "M30", "M15", "M5", "M1")
     lines = [f"🧭 ANÁLISE MULTITEMPORAL — {symbol}", ""]
     for tf in order:
         r = results.get(tf)
@@ -368,7 +410,7 @@ def analyse_multi_timeframe(symbol):
 
 
 def run_multi_analysis(chat_id, symbol):
-    send(chat_id, f"⏳ A comparar H1, M30, M15, M5 e M1 de {symbol}. Aguarda...")
+    send(chat_id, f"⏳ A comparar H1, M30, M15, M5 e M1 de {symbol}. As consultas serão controladas para respeitar os limites da Deriv...")
     try:
         report = analyse_multi_timeframe(symbol)
         send(chat_id, "🤖 MACUMU AI TRADER\n\n" + report,
