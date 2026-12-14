@@ -1,4 +1,5 @@
 import os, json, time, math, logging, urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from flask import Flask, request, jsonify
 from websocket import create_connection
@@ -297,26 +298,109 @@ def analyse(symbol, timeframe):
     return decision, explanation
 
 
+def analyse_multi_timeframe(symbol):
+    """Consulta os cinco períodos em paralelo; não altera os critérios do sinal individual."""
+    results = {}
+    errors = {}
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        futures = {pool.submit(get_candle_data, symbol, tf): tf for tf in TIMEFRAMES}
+        for future in as_completed(futures):
+            tf = futures[future]
+            try:
+                cs, stats = future.result()
+                if len(cs) < 60:
+                    errors[tf] = f"histórico insuficiente ({len(cs)} velas válidas)"
+                    continue
+                v = indicator_snapshot(cs)
+                diff, rsi = v["diff"], v["rsi"]
+                if diff > 0.025 and 52 <= rsi <= 68:
+                    decision = "RISE"
+                elif diff < -0.025 and 32 <= rsi <= 48:
+                    decision = "FALL"
+                else:
+                    decision = "WAIT"
+                results[tf] = {"decision": decision, "adx": v["adx_value"],
+                    "diff": diff, "rsi": rsi, "plus": v["plus_di"], "minus": v["minus_di"],
+                    "hist": v["histogram"], "ema": (v["e9"], v["e21"], v["e50"])}
+            except Exception as exc:
+                logging.warning("Falha multitemporal %s: %s", tf, exc)
+                errors[tf] = "consulta indisponível"
+    if not results:
+        raise RuntimeError("Não foi possível obter dados suficientes em nenhuma temporalidade.")
+
+    order = ("H1", "M30", "M15", "M5", "M1")
+    lines = [f"🧭 ANÁLISE MULTITEMPORAL — {symbol}", ""]
+    for tf in order:
+        r = results.get(tf)
+        if not r:
+            lines.append(f"{tf}: {errors.get(tf, 'sem dados')}")
+            continue
+        lines.append(f"{tf}: {r['decision']} | EMA9/21 {r['diff']:+.3f}% | RSI {r['rsi']:.1f} | ADX {r['adx']:.1f}")
+    bullish = sum(1 for r in results.values() if r["decision"] == "RISE")
+    bearish = sum(1 for r in results.values() if r["decision"] == "FALL")
+    waiting = sum(1 for r in results.values() if r["decision"] == "WAIT")
+    strong = sum(1 for r in results.values() if r["adx"] >= 25)
+    weak = sum(1 for r in results.values() if r["adx"] < 20)
+    lines += ["", f"Confluência: {bullish} RISE | {bearish} FALL | {waiting} WAIT.",
+              f"Força: {strong} temporalidade(s) com ADX ≥25; {weak} com ADX <20."]
+    # Contexto de H1/M30 pesa mais; M1 apenas informa o timing.
+    higher = [results[tf]["decision"] for tf in ("H1", "M30") if tf in results and results[tf]["decision"] != "WAIT"]
+    lower = [results[tf]["decision"] for tf in ("M15", "M5", "M1") if tf in results and results[tf]["decision"] != "WAIT"]
+    if bullish and bearish:
+        summary = "DIVERGÊNCIA: existem leituras RISE e FALL entre as temporalidades."
+    elif not bullish and not bearish:
+        summary = "SEM DIRECÇÃO: todas as temporalidades disponíveis estão em WAIT."
+    elif weak >= max(1, len(results)//2):
+        summary = "TENDÊNCIA FRACA: muitas temporalidades apresentam ADX abaixo de 20."
+    elif higher and any(x != higher[0] for x in higher):
+        summary = "CONFLITO NO CONTEXTO PRINCIPAL: H1 e M30 não concordam."
+    elif higher and lower and any(x != higher[0] for x in lower):
+        summary = "CONFLITO: períodos curtos divergem do contexto H1/M30."
+    elif len([r for r in results.values() if r["decision"] == ("RISE" if bullish else "FALL")]) >= 3:
+        summary = "CONFLUÊNCIA DIRECCIONAL: pelo menos três períodos concordam; ainda requer confirmação."
+    else:
+        summary = "CONFLUÊNCIA LIMITADA: não há confirmação suficiente entre períodos."
+    lines += ["", "Leitura geral: " + summary,
+        "", "Hierarquia: H1 = contexto; M30 = confirmação; M15 = estrutura intermédia; M5 = oportunidade; M1 = timing.",
+        "Esta leitura não cria uma nova ordem nem altera os critérios individuais RISE/FALL/WAIT.",
+        "⚠️ Análise experimental, não é aconselhamento financeiro nem garantia de lucro. Testa em conta demo."]
+    return "\n".join(lines)
+
+
+def run_multi_analysis(chat_id, symbol):
+    send(chat_id, f"⏳ A comparar H1, M30, M15, M5 e M1 de {symbol}. Aguarda...")
+    try:
+        report = analyse_multi_timeframe(symbol)
+        send(chat_id, "🤖 MACUMU AI TRADER\n\n" + report,
+             [[{"text":"🔄 Nova análise multitemporal", "callback_data":f"multi:{symbol}"}],
+              [{"text":"📊 Sinal individual", "callback_data":"markets:0"}],
+              [{"text":"🏠 Menu principal", "callback_data":"home"}]])
+    except Exception:
+        logging.exception("Falha na análise multitemporal")
+        send(chat_id, "Não foi possível concluir a análise multitemporal. Tenta novamente mais tarde.")
+
+
 def main_keyboard():
     return [[{"text":"📊 OBTER SINAL","callback_data":"markets:0"}],
             [{"text":"📈 VER MERCADOS","callback_data":"markets:0"}],
+            [{"text":"🧭 ANÁLISE MULTITEMPORAL","callback_data":"markets_multi:0"}],
             [{"text":"ℹ️ AJUDA","callback_data":"help"}]]
 
 
-def show_markets(chat_id, page=0):
+def show_markets(chat_id, page=0, multi=False):
     available = symbols()
     if not available:
         send(chat_id,"Não foram encontrados índices sintéticos neste momento."); return
     pages = (len(available)+PAGE_SIZE-1)//PAGE_SIZE
     page = max(0,min(page,pages-1))
     selected = available[page*PAGE_SIZE:(page+1)*PAGE_SIZE]
-    keyboard = [[{"text":f"{name} ({code})"[:60],"callback_data":f"market:{code}"}] for code,name in selected]
+    keyboard = [[{"text":f"{name} ({code})"[:60],"callback_data":f"market_multi:{code}" if multi else f"market:{code}"}] for code,name in selected]
     nav=[]
-    if page>0: nav.append({"text":"⬅️ Anterior","callback_data":f"markets:{page-1}"})
-    if page<pages-1: nav.append({"text":"Seguinte ➡️","callback_data":f"markets:{page+1}"})
+    if page>0: nav.append({"text":"⬅️ Anterior","callback_data":f"markets_multi:{page-1}" if multi else f"markets:{page-1}"})
+    if page<pages-1: nav.append({"text":"Seguinte ➡️","callback_data":f"markets_multi:{page+1}" if multi else f"markets:{page+1}"})
     if nav: keyboard.append(nav)
     keyboard.append([{"text":"🏠 Menu principal","callback_data":"home"}])
-    send(chat_id,f"📈 Escolhe o índice sintético:\nPágina {page+1} de {pages} • {len(available)} mercados.",keyboard)
+    send(chat_id,f"📈 Escolhe o índice sintético para {'análise multitemporal' if multi else 'sinal individual'}:\nPágina {page+1} de {pages} • {len(available)} mercados.",keyboard)
 
 
 def show_timeframes(chat_id,symbol):
@@ -344,9 +428,13 @@ def handle_message(message):
     if not chat_id or not txt: return
     cmd=txt.split()[0].split("@")[0].lower()
     if cmd=="/start":
-        send(chat_id,"🤖 MACUMU AI TRADER\n\nBem-vindo! Escolhe OBTER SINAL.\nComandos: /diagnostico R_100 M15 | /padroes R_100 M5",main_keyboard())
+        send(chat_id,"🤖 MACUMU AI TRADER\n\nBem-vindo! Escolhe OBTER SINAL.\nComandos: /diagnostico R_100 M15 | /padroes R_100 M5 | /multi R_100",main_keyboard())
     elif cmd=="/help":
-        send(chat_id,"Escolhe OBTER SINAL, mercado e temporalidade.\nRISE = subida; FALL = descida; WAIT = aguardar.\n/diagnostico R_100 M15\n/padroes R_100 M5\nEMA50, MACD e ADX são informativos e ainda não alteram os sinais.",main_keyboard())
+        send(chat_id,"Escolhe OBTER SINAL para um período ou ANÁLISE MULTITEMPORAL para comparar os cinco.\nRISE = subida; FALL = descida; WAIT = aguardar.\n/diagnostico R_100 M15\n/padroes R_100 M5\nEMA50, MACD e ADX são informativos e ainda não alteram os sinais.",main_keyboard())
+    elif cmd=="/multi":
+        p=txt.split()
+        if len(p)!=2: send(chat_id,"Formato: /multi R_100")
+        else: run_multi_analysis(chat_id,p[1].upper())
     elif cmd=="/markets":
         try: show_markets(chat_id)
         except Exception:
@@ -377,7 +465,10 @@ def handle_callback(callback):
     try:
         if data=="home": send(chat_id,"🤖 MACUMU AI TRADER\n\nO que pretendes fazer?",main_keyboard())
         elif data=="help": send(chat_id,"1. Clica OBTER SINAL. 2. Escolhe o índice. 3. Escolhe a temporalidade.\nEMA50, MACD e ADX são informativos nesta versão.",main_keyboard())
+        elif data.startswith("markets_multi:"): show_markets(chat_id,int(data.split(":",1)[1]),multi=True)
         elif data.startswith("markets:"): show_markets(chat_id,int(data.split(":",1)[1]))
+        elif data.startswith("market_multi:"): run_multi_analysis(chat_id,data.split(":",1)[1])
+        elif data.startswith("multi:"): run_multi_analysis(chat_id,data.split(":",1)[1])
         elif data.startswith("market:"): show_timeframes(chat_id,data.split(":",1)[1])
         elif data.startswith("time:"):
             _,symbol,tf=data.split(":")
