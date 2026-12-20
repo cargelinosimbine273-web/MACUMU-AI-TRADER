@@ -37,7 +37,9 @@ MULTI_REQUEST_PAUSE = 1.2
 # Estado em memória: válido para um único processo/instância.
 DERIV_LOCK = threading.Lock()
 CACHE_LOCK = threading.Lock()
-CANDLE_CACHE = {}
+CANDLE_CACHE = OrderedDict()
+FETCH_LOCKS = {}
+MAX_CACHE_ENTRIES = 100
 UPDATE_QUEUE = queue.Queue(maxsize=QUEUE_SIZE)
 STATE_LOCK = threading.Lock()
 SEEN_UPDATES = OrderedDict()
@@ -124,7 +126,7 @@ def symbols():
     return sorted(found.items(), key=lambda x: x[1].lower())
 
 
-def get_candle_data(symbol, timeframe, force_refresh=False):
+def _get_candle_data_impl(symbol, timeframe, force_refresh=False):
     if timeframe not in GRANULARITIES:
         raise ValueError("Temporalidade inválida.")
     key = (symbol, timeframe)
@@ -133,12 +135,16 @@ def get_candle_data(symbol, timeframe, force_refresh=False):
         with CACHE_LOCK:
             cached = CANDLE_CACHE.get(key)
             if cached and now_mono - cached["stored"] <= CACHE_TTL[timeframe]:
+                CANDLE_CACHE.move_to_end(key)
+                log.info("CACHE HIT %s/%s idade=%.2fs", symbol, timeframe, now_mono-cached["stored"])
                 return [dict(x) for x in cached["candles"]], dict(cached["stats"])
+        log.info("CACHE %s %s/%s", "EXPIRED" if cached else "MISS", symbol, timeframe)
 
     request_data = {"ticks_history": symbol, "count": 150, "end": "latest",
                     "style": "candles", "granularity": GRANULARITIES[timeframe],
                     "req_id": 102}
     response = None
+    fetch_started = time.monotonic()
     for attempt in range(3):
         try:
             response = deriv(request_data)
@@ -177,10 +183,28 @@ def get_candle_data(symbol, timeframe, force_refresh=False):
     stats = {"received": len(raw), "closed_valid": len(valid), "open_excluded": open_count,
              "invalid": invalid, "duplicates": duplicates, "granularity": gran,
              "fetched_at": int(time.time())}
+    elapsed = time.monotonic() - fetch_started
     with CACHE_LOCK:
         CANDLE_CACHE[key] = {"stored": time.monotonic(),
                              "candles": [dict(x) for x in valid], "stats": dict(stats)}
+        CANDLE_CACHE.move_to_end(key)
+        while len(CANDLE_CACHE) > MAX_CACHE_ENTRIES:
+            evicted, _ = CANDLE_CACHE.popitem(last=False)
+            log.info("CACHE EVICT %s/%s", evicted[0], evicted[1])
+    log.info("DERIV FETCH %s/%s duração=%.2fs recebidas=%s válidas=%s",
+             symbol, timeframe, elapsed, len(raw), len(valid))
     return valid, stats
+
+
+# Serializa pedidos da mesma chave para impedir consultas Deriv duplicadas.
+_FETCH_LOCKS = {}
+_FETCH_LOCKS_GUARD = threading.Lock()
+def get_candle_data(symbol, timeframe, force_refresh=False):
+    key = (str(symbol), timeframe)
+    with _FETCH_LOCKS_GUARD:
+        lock = _FETCH_LOCKS.setdefault(key, threading.Lock())
+    with lock:
+        return _get_candle_data_impl(symbol, timeframe, force_refresh)
 
 
 def ema(values, period):
@@ -457,9 +481,13 @@ def analyse_multi_timeframe(symbol):
     results, errors = {}, {}
     for i, tf in enumerate(order):
         try:
-            if i:
-                time.sleep(MULTI_REQUEST_PAUSE)
+            cache_fresh = False
+            with CACHE_LOCK:
+                item = CANDLE_CACHE.get((str(symbol), tf))
+                cache_fresh = bool(item and time.monotonic()-item["stored"] <= CACHE_TTL[tf])
             candles, _ = get_candle_data(symbol, tf)
+            if i and not cache_fresh:
+                time.sleep(MULTI_REQUEST_PAUSE)
             if len(candles) < MIN_CANDLES:
                 errors[tf] = f"histórico insuficiente ({len(candles)} velas)"
             else:
@@ -564,7 +592,7 @@ def run_analysis(chat_id, symbol, timeframe):
 
 
 def run_multi_analysis(chat_id, symbol):
-    send(chat_id, f"⏳ A comparar H1, M30, M15 e M1 de {symbol}. As consultas serão controladas...")
+    send(chat_id, f"⏳ A comparar H1, M30, M15, M5 e M1 de {symbol}. As consultas serão controladas...")
     try:
         report = analyse_multi_timeframe(symbol)
         send(chat_id, "🤖 MACUMU AI TRADER\n\n" + report,
