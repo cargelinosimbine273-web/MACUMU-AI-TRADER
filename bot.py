@@ -42,6 +42,8 @@ UPDATE_QUEUE = queue.Queue(maxsize=QUEUE_SIZE)
 STATE_LOCK = threading.Lock()
 SEEN_UPDATES = OrderedDict()
 WORKER_THREAD = None
+WORKER_PID = None
+WORKER_LOCK = threading.Lock()
 STOP_EVENT = threading.Event()
 WEBHOOK_REGISTERED = False
 WEBHOOK_LOCK = threading.Lock()
@@ -720,12 +722,39 @@ def worker_loop():
 
 
 def start_worker():
-    global WORKER_THREAD
-    if WORKER_THREAD and WORKER_THREAD.is_alive():
-        return
-    STOP_EVENT.clear()
-    WORKER_THREAD = threading.Thread(target=worker_loop, name="telegram-update-worker", daemon=True)
-    WORKER_THREAD.start()
+    """Start one queue worker in the current Gunicorn worker process.
+
+    Never start background threads while importing this module: Gunicorn may
+    import/preload the app in its master process before forking workers.
+    Threads do not survive fork, which previously left webhooks queued forever.
+    """
+    global WORKER_THREAD, WORKER_PID
+    current_pid = os.getpid()
+    with WORKER_LOCK:
+        if WORKER_PID == current_pid and WORKER_THREAD and WORKER_THREAD.is_alive():
+            return
+        # A forked child must own fresh thread state.
+        WORKER_THREAD = None
+        WORKER_PID = current_pid
+        STOP_EVENT.clear()
+        WORKER_THREAD = threading.Thread(
+            target=worker_loop, name="telegram-update-worker", daemon=True
+        )
+        WORKER_THREAD.start()
+        log.info("Worker de actualizações iniciado no processo PID %s.", current_pid)
+
+
+def ensure_runtime_started():
+    """Ensure runtime services are started inside the serving process."""
+    start_worker()
+    if os.getenv("REGISTER_WEBHOOK_ON_START", "1").strip() == "1":
+        register_webhook()
+
+
+@app.before_request
+def initialize_runtime_for_serving_process():
+    # First HTTP request runs inside the actual Gunicorn serving worker.
+    ensure_runtime_started()
 
 
 @app.get("/")
@@ -783,8 +812,6 @@ def register_webhook():
             log.exception("Falha ao registar webhook.")
 
 
-# Inicia worker em cada processo. Configure Gunicorn com --workers 1:
-# a fila e a deduplicação são locais à memória deste processo.
-start_worker()
-if os.getenv("REGISTER_WEBHOOK_ON_START", "1").strip() == "1":
-    register_webhook()
+# O worker e o webhook são iniciados por initialize_runtime_for_serving_process,
+# dentro do processo que efectivamente atende os pedidos HTTP.
+# Configure Gunicorn com --workers 1: fila e deduplicação são em memória.
