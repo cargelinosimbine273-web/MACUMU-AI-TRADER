@@ -1,57 +1,92 @@
-import os, json, time, math, logging, urllib.request, threading
+import os
+import json
+import time
+import math
+import logging
+import urllib.request
+import urllib.error
+import threading
+import queue
+from collections import OrderedDict
 from datetime import datetime, timezone
+
 from flask import Flask, request, jsonify
 from websocket import create_connection
 
+# MACUMU AI TRADER — Fase 1 consolidada
+# Compatível com Python 3.11+ e Render. Para fila em memória, usar 1 worker Gunicorn.
 app = Flask(__name__)
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper(),
+                    format="%(asctime)s %(levelname)s %(threadName)s %(message)s")
+log = logging.getLogger("macumu")
+
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET", "").strip()
 PUBLIC = os.getenv("RENDER_EXTERNAL_URL", "").strip()
-WS = "wss://api.derivws.com/trading/v1/options/ws/public"
+WS_URL = "wss://api.derivws.com/trading/v1/options/ws/public"
+
 TIMEFRAMES = ("M1", "M5", "M15", "M30", "H1")
-PAGE_SIZE = 8
 GRANULARITIES = {"M1": 60, "M5": 300, "M15": 900, "M30": 1800, "H1": 3600}
-
-# Evita pedidos simultâneos e reutiliza temporariamente velas recentes.
-DERIV_REQUEST_LOCK = threading.Lock()
-CANDLE_CACHE = {}
-CANDLE_CACHE_LOCK = threading.Lock()
 CACHE_TTL = {"M1": 20, "M5": 30, "M15": 45, "M30": 60, "H1": 60}
-MULTI_REQUEST_PAUSE = 1.5
+PAGE_SIZE = 8
+MIN_CANDLES = 60
+QUEUE_SIZE = 200
+DEDUP_SIZE = 5000
+MULTI_REQUEST_PAUSE = 1.2
+
+# Estado em memória: válido para um único processo/instância.
+DERIV_LOCK = threading.Lock()
+CACHE_LOCK = threading.Lock()
+CANDLE_CACHE = {}
+UPDATE_QUEUE = queue.Queue(maxsize=QUEUE_SIZE)
+STATE_LOCK = threading.Lock()
+SEEN_UPDATES = OrderedDict()
+WORKER_THREAD = None
+STOP_EVENT = threading.Event()
+WEBHOOK_REGISTERED = False
+WEBHOOK_LOCK = threading.Lock()
+LAST_UPDATE_AT = None
+LAST_UPDATE_ERROR = None
 
 
-def tg(method, data=None):
+def tg(method, data=None, timeout=25):
     if not TOKEN:
         raise RuntimeError("TELEGRAM_BOT_TOKEN não configurado.")
-    req = urllib.request.Request(f"https://api.telegram.org/bot{TOKEN}/{method}",
-        data=json.dumps(data or {}).encode(), headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=30) as response:
-        result = json.loads(response.read().decode())
+    body = json.dumps(data or {}).encode("utf-8")
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{TOKEN}/{method}",
+        data=body, headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            result = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        # Não registar URL: contém o token do bot.
+        raise RuntimeError(f"Telegram HTTP {exc.code}.") from exc
+    except Exception as exc:
+        raise RuntimeError("Falha de comunicação com Telegram.") from exc
     if not result.get("ok"):
-        raise RuntimeError("Erro devolvido pela API do Telegram.")
+        raise RuntimeError("Telegram devolveu uma resposta não-ok.")
     return result
 
 
 def send(chat_id, message, keyboard=None):
-    payload = {"chat_id": chat_id, "text": message}
+    payload = {"chat_id": chat_id, "text": str(message)[:4000]}
     if keyboard:
         payload["reply_markup"] = {"inline_keyboard": keyboard}
-    tg("sendMessage", payload)
+    return tg("sendMessage", payload)
 
 
 def answer_callback(callback_id):
     try:
-        tg("answerCallbackQuery", {"callback_query_id": callback_id})
+        tg("answerCallbackQuery", {"callback_query_id": callback_id}, timeout=10)
     except Exception:
-        logging.exception("Falha ao responder ao botão.")
+        log.exception("Falha ao responder ao callback.")
 
 
 def deriv(data):
-    # Uma ligação de cada vez reduz picos de pedidos ao endpoint público.
-    with DERIV_REQUEST_LOCK:
+    with DERIV_LOCK:
         deadline = time.monotonic() + 25
-        ws = create_connection(WS, timeout=25)
+        ws = create_connection(WS_URL, timeout=15)
         try:
             ws.send(json.dumps(data))
             while time.monotonic() < deadline:
@@ -59,61 +94,65 @@ def deriv(data):
                 try:
                     result = json.loads(ws.recv())
                 except Exception as exc:
-                    raise RuntimeError("Tempo esgotado na consulta à Deriv.") from exc
+                    raise RuntimeError("Tempo esgotado na consulta Deriv.") from exc
                 if result.get("error"):
-                    raise RuntimeError(result["error"].get("message", "Erro da Deriv"))
+                    message = result["error"].get("message", "Erro Deriv")
+                    raise RuntimeError(str(message)[:180])
                 if result.get("req_id") == data.get("req_id"):
                     return result
-            raise RuntimeError("A Deriv não respondeu a tempo.")
+            raise RuntimeError("A Deriv não respondeu dentro do prazo.")
         finally:
-            try: ws.close()
-            except Exception: pass
+            try:
+                ws.close()
+            except Exception:
+                pass
 
 
 def symbols():
     response = deriv({"active_symbols": "brief", "req_id": 101})
-    found = []
+    found = {}
     for item in response.get("active_symbols") or []:
         code = item.get("underlying_symbol") or item.get("symbol")
         name = item.get("underlying_symbol_name") or item.get("display_name") or code
-        fields = " ".join(str(item.get(k) or "") for k in ("market", "subgroup", "submarket", "display_name")).lower()
-        if code and any(w in fields for w in ("synthetic", "volatility", "boom", "crash", "step", "jump", "drift", "index")):
-            found.append((str(code), str(name)))
-    return sorted(dict(found).items(), key=lambda x: x[1].lower())
+        fields = " ".join(str(item.get(k) or "") for k in
+                          ("market", "subgroup", "submarket", "display_name")).lower()
+        if code and any(w in fields for w in
+                        ("synthetic", "volatility", "boom", "crash", "step", "jump", "drift", "index")):
+            found[str(code)] = str(name)
+    return sorted(found.items(), key=lambda x: x[1].lower())
 
 
 def get_candle_data(symbol, timeframe, force_refresh=False):
     if timeframe not in GRANULARITIES:
         raise ValueError("Temporalidade inválida.")
-    cache_key = (symbol, timeframe)
+    key = (symbol, timeframe)
     now_mono = time.monotonic()
     if not force_refresh:
-        with CANDLE_CACHE_LOCK:
-            cached = CANDLE_CACHE.get(cache_key)
+        with CACHE_LOCK:
+            cached = CANDLE_CACHE.get(key)
             if cached and now_mono - cached["stored"] <= CACHE_TTL[timeframe]:
-                # Devolve cópias para evitar alterações acidentais ao cache.
-                return [dict(c) for c in cached["candles"]], dict(cached["stats"])
+                return [dict(x) for x in cached["candles"]], dict(cached["stats"])
 
-    gran = GRANULARITIES[timeframe]
     request_data = {"ticks_history": symbol, "count": 150, "end": "latest",
-                    "style": "candles", "granularity": gran, "req_id": 102}
+                    "style": "candles", "granularity": GRANULARITIES[timeframe],
+                    "req_id": 102}
     response = None
     for attempt in range(3):
         try:
             response = deriv(request_data)
             break
         except RuntimeError as exc:
-            message = str(exc).lower()
-            limited = "rate limit" in message or "too many" in message or "429" in message
+            msg = str(exc).lower()
+            limited = any(x in msg for x in ("rate limit", "too many", "429", "frequency"))
             if not limited or attempt == 2:
                 raise
-            wait_seconds = 3 * (attempt + 1)
-            logging.warning("Limite da Deriv em %s/%s; nova tentativa em %ss.", timeframe, symbol, wait_seconds)
-            time.sleep(wait_seconds)
+            time.sleep(2 * (attempt + 1))
 
-    raw, now = response.get("candles") or [], int(time.time())
+    raw = response.get("candles") or []
+    now = int(time.time())
     valid, seen = [], set()
     invalid = duplicates = open_count = 0
+    gran = GRANULARITIES[timeframe]
     for item in raw:
         try:
             epoch = int(item["epoch"])
@@ -134,476 +173,618 @@ def get_candle_data(symbol, timeframe, force_refresh=False):
             invalid += 1
     valid.sort(key=lambda x: x["epoch"])
     stats = {"received": len(raw), "closed_valid": len(valid), "open_excluded": open_count,
-             "invalid": invalid, "duplicates": duplicates, "granularity": gran}
-    with CANDLE_CACHE_LOCK:
-        CANDLE_CACHE[cache_key] = {"stored": time.monotonic(),
-                                   "candles": [dict(c) for c in valid], "stats": dict(stats)}
+             "invalid": invalid, "duplicates": duplicates, "granularity": gran,
+             "fetched_at": int(time.time())}
+    with CACHE_LOCK:
+        CANDLE_CACHE[key] = {"stored": time.monotonic(),
+                             "candles": [dict(x) for x in valid], "stats": dict(stats)}
     return valid, stats
 
 
 def ema(values, period):
-    if len(values) < period: raise ValueError(f"Histórico insuficiente para EMA{period}.")
-    alpha, result = 2 / (period + 1), sum(values[:period]) / period
-    for value in values[period:]: result = alpha * value + (1 - alpha) * result
-    return result
+    if period <= 0 or len(values) < period:
+        raise ValueError(f"Histórico insuficiente para EMA{period}.")
+    value = sum(values[:period]) / period
+    alpha = 2.0 / (period + 1)
+    for x in values[period:]:
+        value = alpha * x + (1 - alpha) * value
+    return value
 
 
 def ema_series(values, period):
-    if len(values) < period: raise ValueError(f"Histórico insuficiente para EMA{period}.")
-    alpha, result = 2 / (period + 1), sum(values[:period]) / period
-    output = [None] * (period - 1) + [result]
-    for value in values[period:]:
-        result = alpha * value + (1 - alpha) * result
-        output.append(result)
-    return output
+    if period <= 0 or len(values) < period:
+        raise ValueError(f"Histórico insuficiente para EMA{period}.")
+    alpha = 2.0 / (period + 1)
+    value = sum(values[:period]) / period
+    out = [None] * (period - 1) + [value]
+    for x in values[period:]:
+        value = alpha * x + (1 - alpha) * value
+        out.append(value)
+    return out
 
 
 def rsi_wilder(values, period=14):
-    if len(values) <= period: raise ValueError("Histórico insuficiente para RSI.")
-    changes = [values[i] - values[i-1] for i in range(1, len(values))]
+    if len(values) <= period:
+        raise ValueError("Histórico insuficiente para RSI.")
+    changes = [values[i] - values[i - 1] for i in range(1, len(values))]
     gain = sum(max(x, 0) for x in changes[:period]) / period
     loss = sum(max(-x, 0) for x in changes[:period]) / period
     for x in changes[period:]:
-        gain = (gain * (period-1) + max(x, 0)) / period
-        loss = (loss * (period-1) + max(-x, 0)) / period
-    if loss == 0: return 100.0 if gain > 0 else 50.0
-    return 100 - 100 / (1 + gain / loss)
+        gain = (gain * (period - 1) + max(x, 0)) / period
+        loss = (loss * (period - 1) + max(-x, 0)) / period
+    if loss == 0:
+        return 100.0 if gain > 0 else 50.0
+    if gain == 0:
+        return 0.0
+    return 100.0 - 100.0 / (1.0 + gain / loss)
 
 
 def macd(values, fast=12, slow=26, signal_period=9):
-    """MACD: EMA12 menos EMA26; sinal EMA9 do MACD."""
-    if len(values) < slow + signal_period: raise ValueError("Histórico insuficiente para MACD.")
-    fast_line, slow_line = ema_series(values, fast), ema_series(values, slow)
-    line = [f-s if f is not None and s is not None else None for f, s in zip(fast_line, slow_line)]
-    valid = [v for v in line if v is not None]
-    signal = ema_series(valid, signal_period)[-1]
-    value = valid[-1]
-    return value, signal, value-signal
+    if len(values) < slow + signal_period:
+        raise ValueError("Histórico insuficiente para MACD.")
+    f, s = ema_series(values, fast), ema_series(values, slow)
+    line = [a - b for a, b in zip(f, s) if a is not None and b is not None]
+    signal = ema_series(line, signal_period)[-1]
+    value = line[-1]
+    return value, signal, value - signal
 
 
 def adx(candles, period=14):
-    """ADX de Wilder e linhas +DI/-DI calculados a partir de OHLC."""
-    if len(candles) < 2*period + 1: raise ValueError("Histórico insuficiente para ADX.")
+    if len(candles) < 2 * period + 1:
+        raise ValueError("Histórico insuficiente para ADX.")
     trs, plus, minus = [], [], []
     for i in range(1, len(candles)):
-        cur, prev = candles[i], candles[i-1]
-        up, down = cur["high"]-prev["high"], prev["low"]-cur["low"]
+        cur, prev = candles[i], candles[i - 1]
+        up = cur["high"] - prev["high"]
+        down = prev["low"] - cur["low"]
         plus.append(up if up > down and up > 0 else 0.0)
         minus.append(down if down > up and down > 0 else 0.0)
-        trs.append(max(cur["high"]-cur["low"], abs(cur["high"]-prev["close"]), abs(cur["low"]-prev["close"])))
+        trs.append(max(cur["high"] - cur["low"],
+                       abs(cur["high"] - prev["close"]),
+                       abs(cur["low"] - prev["close"])))
     tr, p, m = sum(trs[:period]), sum(plus[:period]), sum(minus[:period])
-    dx = []
-    def di_values(t, pdm, mdm):
-        return (100*pdm/t, 100*mdm/t) if t > 0 else (0.0, 0.0)
-    pdi, mdi = di_values(tr, p, m)
-    dx.append(100*abs(pdi-mdi)/(pdi+mdi) if pdi+mdi else 0.0)
+
+    def di(t, pdm, mdm):
+        return (100 * pdm / t, 100 * mdm / t) if t else (0.0, 0.0)
+
+    pdi, mdi = di(tr, p, m)
+    dx = [100 * abs(pdi - mdi) / (pdi + mdi) if pdi + mdi else 0.0]
     for i in range(period, len(trs)):
-        tr = tr - tr/period + trs[i]
-        p = p - p/period + plus[i]
-        m = m - m/period + minus[i]
-        pdi, mdi = di_values(tr, p, m)
-        dx.append(100*abs(pdi-mdi)/(pdi+mdi) if pdi+mdi else 0.0)
-    if len(dx) < period: raise ValueError("Histórico insuficiente para suavizar ADX.")
-    value = sum(dx[:period])/period
-    for x in dx[period:]: value = (value*(period-1)+x)/period
+        tr = tr - tr / period + trs[i]
+        p = p - p / period + plus[i]
+        m = m - m / period + minus[i]
+        pdi, mdi = di(tr, p, m)
+        dx.append(100 * abs(pdi - mdi) / (pdi + mdi) if pdi + mdi else 0.0)
+    if len(dx) < period:
+        raise ValueError("Histórico insuficiente para suavizar ADX.")
+    value = sum(dx[:period]) / period
+    for x in dx[period:]:
+        value = (value * (period - 1) + x) / period
     return value, pdi, mdi
 
 
-def parts(c):
-    body = abs(c["close"]-c["open"])
-    span = c["high"]-c["low"]
-    upper = c["high"]-max(c["open"], c["close"])
-    lower = min(c["open"], c["close"])-c["low"]
+def candle_parts(c):
+    body = abs(c["close"] - c["open"])
+    span = c["high"] - c["low"]
+    upper = c["high"] - max(c["open"], c["close"])
+    lower = min(c["open"], c["close"]) - c["low"]
     return body, span, upper, lower
 
 
 def detect_patterns(cs):
-    """Dez padrões heurísticos. A identificação não é confirmação nem sinal."""
+    """Dez padrões heurísticos: Doji, Hammer, Shooting Star, Inverted Hammer,
+    Bullish/Bearish Engulfing, Morning/Evening Star, Three White Soldiers,
+    Three Black Crows. Não são, isoladamente, sinais de negociação."""
     out = []
-    if not cs: return out
+    if not cs:
+        return out
     x = cs[-1]
-    body, span, upper, lower = parts(x)
-    if span <= 0: return out
-    safe = max(body, span*0.01)
+    body, span, upper, lower = candle_parts(x)
+    if span <= 0:
+        return out
+    safe = max(body, span * 0.01)
     body_low, body_high = min(x["open"], x["close"]), max(x["open"], x["close"])
-    pos, ratio = (body_low-x["low"])/span, body/span
-    if ratio <= 0.10: out.append(("Doji", "NEUTRO", "Corpo muito pequeno face à amplitude."))
-    prior_closes = [c["close"] for c in cs[-4:-1]]
-    prior_downtrend = len(prior_closes) == 3 and prior_closes[0] > prior_closes[1] > prior_closes[2]
-    prior_uptrend = len(prior_closes) == 3 and prior_closes[0] < prior_closes[1] < prior_closes[2]
-    if lower >= 2*safe and upper <= max(0.35*safe, span*0.05) and pos >= 0.55 and prior_downtrend:
-        out.append(("Hammer (martelo)", "POTENCIAL ALTA", "Sombra inferior longa após movimento descendente; requer confirmação."))
-    if upper >= 2*safe and lower <= max(0.35*safe, span*0.05) and pos <= 0.35 and prior_uptrend:
-        out.append(("Shooting Star", "POTENCIAL BAIXA", "Sombra superior longa após movimento ascendente; requer confirmação."))
-    if upper >= 2*safe and lower <= max(0.35*safe, span*0.05) and pos <= 0.35 and prior_downtrend:
-        out.append(("Inverted Hammer", "POTENCIAL ALTA", "Sombra superior longa após movimento descendente; requer confirmação."))
+    pos, ratio = (body_low - x["low"]) / span, body / span
+    if ratio <= 0.10:
+        out.append(("Doji", "NEUTRO", "Corpo muito pequeno face à amplitude."))
+
+    prior = [c["close"] for c in cs[-4:-1]]
+    downtrend = len(prior) == 3 and prior[0] > prior[1] > prior[2]
+    uptrend = len(prior) == 3 and prior[0] < prior[1] < prior[2]
+    if lower >= 2 * safe and upper <= max(.35 * safe, span * .05) and pos >= .55 and downtrend:
+        out.append(("Hammer", "POTENCIAL ALTA", "Sombra inferior longa após movimento descendente."))
+    if upper >= 2 * safe and lower <= max(.35 * safe, span * .05) and pos <= .35 and uptrend:
+        out.append(("Shooting Star", "POTENCIAL BAIXA", "Sombra superior longa após movimento ascendente."))
+    if upper >= 2 * safe and lower <= max(.35 * safe, span * .05) and pos <= .35 and downtrend:
+        out.append(("Inverted Hammer", "POTENCIAL ALTA", "Sombra superior longa após movimento descendente."))
+
     if len(cs) >= 2:
         p = cs[-2]
-        p_bear, p_bull = p["close"] < p["open"], p["close"] > p["open"]
-        x_bull, x_bear = x["close"] > x["open"], x["close"] < x["open"]
-        p_low, p_high = min(p["open"], p["close"]), max(p["open"], p["close"])
-        # Corpo actual tem de envolver integralmente o corpo anterior.
-        if p_bear and x_bull and body_low <= p_low and body_high >= p_high:
-            out.append(("Bullish Engulfing", "POTENCIAL ALTA", "Corpo de alta envolve completamente o corpo anterior de baixa."))
-        if p_bull and x_bear and body_low <= p_low and body_high >= p_high:
-            out.append(("Bearish Engulfing", "POTENCIAL BAIXA", "Corpo de baixa envolve completamente o corpo anterior de alta."))
+        pbear, pbull = p["close"] < p["open"], p["close"] > p["open"]
+        xbull, xbear = x["close"] > x["open"], x["close"] < x["open"]
+        pl, ph = min(p["open"], p["close"]), max(p["open"], p["close"])
+        if pbear and xbull and body_low <= pl and body_high >= ph:
+            out.append(("Bullish Engulfing", "POTENCIAL ALTA", "Corpo de alta envolve o corpo anterior de baixa."))
+        if pbull and xbear and body_low <= pl and body_high >= ph:
+            out.append(("Bearish Engulfing", "POTENCIAL BAIXA", "Corpo de baixa envolve o corpo anterior de alta."))
+
     if len(cs) >= 3:
         a, b, c = cs[-3:]
-        ab, ar, _, _ = parts(a); bb, br, _, _ = parts(b); cb, cr, _, _ = parts(c)
-        small = br > 0 and bb/br <= 0.30
-        first_strong = ar > 0 and ab/ar >= 0.45
-        last_strong = cr > 0 and cb/cr >= 0.40
-        midpoint = (a["open"]+a["close"])/2
+        ab, ar, _, _ = candle_parts(a)
+        bb, br, _, _ = candle_parts(b)
+        cb, cr, _, _ = candle_parts(c)
+        small = br > 0 and bb / br <= .30
+        first_strong = ar > 0 and ab / ar >= .45
+        last_strong = cr > 0 and cb / cr >= .40
+        midpoint = (a["open"] + a["close"]) / 2
         if a["close"] < a["open"] and small and first_strong and c["close"] > c["open"] and c["close"] > midpoint and last_strong:
-            out.append(("Morning Star", "POTENCIAL ALTA", "Baixa forte, vela pequena e recuperação acima do meio da primeira vela."))
+            out.append(("Morning Star", "POTENCIAL ALTA", "Baixa forte, vela pequena e recuperação acima do meio da primeira."))
         if a["close"] > a["open"] and small and first_strong and c["close"] < c["open"] and c["close"] < midpoint and last_strong:
-            out.append(("Evening Star", "POTENCIAL BAIXA", "Alta forte, vela pequena e recuo abaixo do meio da primeira vela."))
+            out.append(("Evening Star", "POTENCIAL BAIXA", "Alta forte, vela pequena e recuo abaixo do meio da primeira."))
+
         trio = cs[-3:]
         if all(z["close"] > z["open"] for z in trio):
-            bodies = [parts(z)[0] for z in trio]; spans = [parts(z)[1] for z in trio]
+            bodies = [candle_parts(z)[0] for z in trio]
+            spans = [candle_parts(z)[1] for z in trio]
             orderly = trio[0]["close"] < trio[1]["close"] < trio[2]["close"]
-            opens_inside = all(min(trio[i-1]["open"], trio[i-1]["close"]) <= trio[i]["open"] <= max(trio[i-1]["open"], trio[i-1]["close"]) for i in (1,2))
-            strong = all(s > 0 and b/s >= 0.50 for b,s in zip(bodies,spans))
-            small_shadows = all(parts(z)[2] <= max(parts(z)[0]*0.5, 1e-12) for z in trio)
-            if orderly and opens_inside and strong and small_shadows:
-                out.append(("Three White Soldiers", "POTENCIAL ALTA", "Três velas de alta com fechos crescentes e corpos consistentes."))
+            opens_inside = all(min(trio[i-1]["open"], trio[i-1]["close"]) <= trio[i]["open"] <=
+                               max(trio[i-1]["open"], trio[i-1]["close"]) for i in (1, 2))
+            strong = all(s > 0 and b / s >= .50 for b, s in zip(bodies, spans))
+            shadows = all(candle_parts(z)[2] <= max(candle_parts(z)[0] * .5, 1e-12) for z in trio)
+            if orderly and opens_inside and strong and shadows:
+                out.append(("Three White Soldiers", "POTENCIAL ALTA", "Três velas de alta com fechos crescentes."))
         if all(z["close"] < z["open"] for z in trio):
-            bodies = [parts(z)[0] for z in trio]; spans = [parts(z)[1] for z in trio]
+            bodies = [candle_parts(z)[0] for z in trio]
+            spans = [candle_parts(z)[1] for z in trio]
             orderly = trio[0]["close"] > trio[1]["close"] > trio[2]["close"]
-            opens_inside = all(min(trio[i-1]["open"], trio[i-1]["close"]) <= trio[i]["open"] <= max(trio[i-1]["open"], trio[i-1]["close"]) for i in (1,2))
-            strong = all(s > 0 and b/s >= 0.50 for b,s in zip(bodies,spans))
-            small_shadows = all(parts(z)[3] <= max(parts(z)[0]*0.5, 1e-12) for z in trio)
-            if orderly and opens_inside and strong and small_shadows:
-                out.append(("Three Black Crows", "POTENCIAL BAIXA", "Três velas de baixa com fechos decrescentes e corpos consistentes."))
+            opens_inside = all(min(trio[i-1]["open"], trio[i-1]["close"]) <= trio[i]["open"] <=
+                               max(trio[i-1]["open"], trio[i-1]["close"]) for i in (1, 2))
+            strong = all(s > 0 and b / s >= .50 for b, s in zip(bodies, spans))
+            shadows = all(candle_parts(z)[3] <= max(candle_parts(z)[0] * .5, 1e-12) for z in trio)
+            if orderly and opens_inside and strong and shadows:
+                out.append(("Three Black Crows", "POTENCIAL BAIXA", "Três velas de baixa com fechos decrescentes."))
     return out
 
 
 def pattern_text(cs):
     found = detect_patterns(cs)
-    if not found: return "Padrões nas últimas velas: nenhum dos 10 padrões foi reconhecido."
-    return "Padrões reconhecidos nas últimas velas:\n" + "\n".join(f"• {n} — {d}. {detail}" for n,d,detail in found)
-
-
-def candle_diagnostic(symbol, timeframe):
-    cs, st = get_candle_data(symbol, timeframe)
-    lines = [f"🔎 DIAGNÓSTICO DE VELAS — {symbol} / {timeframe}", f"Velas recebidas: {st['received']}",
-             f"Velas fechadas válidas: {st['closed_valid']}", f"Velas abertas excluídas: {st['open_excluded']}",
-             f"Registos inválidos: {st['invalid']}", f"Duplicados: {st['duplicates']}"]
-    if cs:
-        last = cs[-1]
-        opened = datetime.fromtimestamp(last["epoch"], timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-        closed = datetime.fromtimestamp(last["epoch"]+st["granularity"], timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-        lines += ["", "Última vela FECHADA:", f"Abertura: {opened}", f"Fecho: {closed}", f"Open: {last['open']}",
-                  f"High: {last['high']}", f"Low: {last['low']}", f"Close: {last['close']}", "", pattern_text(cs),
-                  "", "Últimas três velas fechadas (mais antiga → mais recente):"]
-        for c in cs[-3:]:
-            stamp = datetime.fromtimestamp(c["epoch"], timezone.utc).strftime("%H:%M:%S UTC")
-            lines.append(f"{stamp} | O:{c['open']} H:{c['high']} L:{c['low']} C:{c['close']}")
-    else: lines.append("Não foi encontrada nenhuma vela fechada válida.")
-    return "\n".join(lines)
+    if not found:
+        return "Padrões nas últimas velas: nenhum dos 10 padrões foi reconhecido."
+    return "Padrões reconhecidos nas últimas velas:\n" + "\n".join(
+        f"• {name} — {direction}. {detail}" for name, direction, detail in found)
 
 
 def indicator_snapshot(cs):
     closes = [c["close"] for c in cs]
-    e9, e21, e50 = ema(closes,9), ema(closes,21), ema(closes,50)
+    e9, e21, e50 = ema(closes, 9), ema(closes, 21), ema(closes, 50)
     rsi = rsi_wilder(closes)
     macd_value, macd_signal, histogram = macd(closes)
     adx_value, plus_di, minus_di = adx(cs)
-    diff = (e9-e21)/e21*100 if e21 else 0.0
-    return locals()
+    diff = (e9 - e21) / e21 * 100 if e21 else 0.0
+    return {"e9": e9, "e21": e21, "e50": e50, "rsi": rsi,
+            "macd_value": macd_value, "macd_signal": macd_signal,
+            "histogram": histogram, "adx_value": adx_value,
+            "plus_di": plus_di, "minus_di": minus_di, "diff": diff}
 
 
 def evaluate_snapshot(cs):
-    """Pontuação técnica centralizada. ADX mede força, nunca direcção."""
+    if len(cs) < MIN_CANDLES:
+        raise ValueError("Histórico insuficiente para avaliação.")
     v = indicator_snapshot(cs)
     e9, e21, e50 = v["e9"], v["e21"], v["e50"]
     rsi, diff = v["rsi"], v["diff"]
-    hist, adx_value = v["histogram"], min(100.0, max(0.0, v["adx_value"]))
+    hist = v["histogram"]
+    adx_value = min(100.0, max(0.0, v["adx_value"]))
     plus_di, minus_di = v["plus_di"], v["minus_di"]
     last = cs[-1]
 
-    # Componentes limitados para que um único indicador não domine o resultado.
-    ema_score = 0
-    if e9 > e21: ema_score += 12
-    elif e9 < e21: ema_score -= 12
-    if e21 > e50: ema_score += 10
-    elif e21 < e50: ema_score -= 10
-    if diff >= 0.025: ema_score += 8
-    elif diff <= -0.025: ema_score -= 8
-
+    ema_score = (12 if e9 > e21 else -12 if e9 < e21 else 0)
+    ema_score += (10 if e21 > e50 else -10 if e21 < e50 else 0)
+    ema_score += (8 if diff >= .025 else -8 if diff <= -.025 else 0)
     rsi_score = 12 if 52 <= rsi <= 68 else -12 if 32 <= rsi <= 48 else 0
     macd_score = 15 if hist > 0 else -15 if hist < 0 else 0
     di_score = 15 if plus_di > minus_di * 1.10 else -15 if minus_di > plus_di * 1.10 else 0
     price_score = 8 if last["close"] > e50 else -8 if last["close"] < e50 else 0
-
-    # ADX apenas aumenta/diminui a confiança da leitura; não dá direcção.
-    raw_score = ema_score + rsi_score + macd_score + di_score + price_score
-    strength_factor = 0.40 if adx_value < 15 else 0.48 if adx_value < 20 else 0.55 if adx_value < 25 else 1.0 if adx_value < 40 else 1.05
-    score = max(-100.0, min(100.0, raw_score * strength_factor))
+    raw = ema_score + rsi_score + macd_score + di_score + price_score
+    factor = .40 if adx_value < 15 else .48 if adx_value < 20 else .55 if adx_value < 25 else 1.0 if adx_value < 40 else 1.05
+    score = max(-100.0, min(100.0, raw * factor))
 
     patterns = detect_patterns(cs)
-    pattern_direction = 0
-    if any(d == "POTENCIAL ALTA" for _, d, _ in patterns): pattern_direction = 1
-    if any(d == "POTENCIAL BAIXA" for _, d, _ in patterns): pattern_direction = -1
-    # Padrão só confirma uma leitura já existente; não inicia sinal sozinho.
-    pattern_confirmation = "nenhuma"
-    if pattern_direction and score >= 30 and pattern_direction == 1:
-        score = min(100.0, score + 4); pattern_confirmation = "confirmação potencial de alta"
-    elif pattern_direction and score <= -30 and pattern_direction == -1:
-        score = max(-100.0, score - 4); pattern_confirmation = "confirmação potencial de baixa"
+    directions = {1 if d == "POTENCIAL ALTA" else -1
+                  for _, d, _ in patterns if d in ("POTENCIAL ALTA", "POTENCIAL BAIXA")}
+    confirmation = "nenhuma"
+    # Só confirmar se todos os padrões direccionais concordarem.
+    if len(directions) == 1:
+        direction = next(iter(directions))
+        if direction == 1 and score >= 30:
+            score = min(100.0, score + 4)
+            confirmation = "confirmação potencial de alta"
+        elif direction == -1 and score <= -30:
+            score = max(-100.0, score - 4)
+            confirmation = "confirmação potencial de baixa"
 
-    # Uma vela anormalmente grande pode distorcer RSI/MACD/DI; não emitir direcção nesse caso.
     recent_ranges = [c["high"] - c["low"] for c in cs[-21:-1]]
     current_range = last["high"] - last["low"]
-    median_range = sorted(recent_ranges)[len(recent_ranges)//2] if recent_ranges else 0.0
-    shock = median_range > 0 and current_range > 4.0 * median_range
-    if shock:
-        decision = "WAIT"
-    elif score >= 35:
-        decision = "RISE"
-    elif score <= -35:
-        decision = "FALL"
-    else:
-        decision = "WAIT"
-
-    # Confiança é força/concordância técnica, NÃO probabilidade de lucro.
+    median_range = sorted(recent_ranges)[len(recent_ranges)//2] if recent_ranges else 0
+    shock = median_range > 0 and current_range > 4 * median_range
+    decision = "WAIT" if shock else "RISE" if score >= 35 else "FALL" if score <= -35 else "WAIT"
     confidence = min(95.0, abs(score))
-    if decision == "WAIT": confidence = max(0.0, min(49.0, confidence))
+    if decision == "WAIT":
+        confidence = min(49.0, confidence)
     return {**v, "adx_value": adx_value, "score": score, "confidence": confidence,
             "decision": decision, "components": {"EMA": ema_score, "RSI": rsi_score,
             "MACD": macd_score, "DI": di_score, "preço/EMA50": price_score},
-            "pattern_confirmation": pattern_confirmation, "patterns": patterns, "shock": shock}
+            "pattern_confirmation": confirmation, "patterns": patterns, "shock": shock}
 
 
 def analyse(symbol, timeframe):
-    cs, st = get_candle_data(symbol, timeframe)
-    if len(cs) < 60:
-        return "WAIT", (f"Histórico insuficiente: {len(cs)} velas fechadas válidas; são necessárias pelo menos 60. "
-            f"Recebidas {st['received']}; abertas excluídas {st['open_excluded']}; inválidas {st['invalid']}; duplicadas {st['duplicates']}.")
+    cs, stats = get_candle_data(symbol, timeframe)
+    if len(cs) < MIN_CANDLES:
+        return "WAIT", (f"Histórico insuficiente: {len(cs)} velas fechadas válidas; "
+                        f"são necessárias pelo menos {MIN_CANDLES}. "
+                        f"Recebidas {stats['received']}; abertas excluídas {stats['open_excluded']}; "
+                        f"inválidas {stats['invalid']}; duplicadas {stats['duplicates']}.")
     r = evaluate_snapshot(cs)
-    e9,e21,e50,rsi = r["e9"],r["e21"],r["e50"],r["rsi"]
-    adx_value,plus_di,minus_di,diff = r["adx_value"],r["plus_di"],r["minus_di"],r["diff"]
-    macd_value,macd_signal,histogram = r["macd_value"],r["macd_signal"],r["histogram"]
     last = cs[-1]
     direction = "alta" if last["close"] > last["open"] else "baixa" if last["close"] < last["open"] else "neutra"
-    ema_read = "alinhamento ascendente" if e9>e21>e50 else "alinhamento descendente" if e9<e21<e50 else "sem alinhamento completo"
-    adx_read = "forte" if adx_value>=25 else "fraca" if adx_value<20 else "intermédia"
-    di_read = "+DI acima de -DI" if plus_di>minus_di else "-DI acima de +DI" if minus_di>plus_di else "DI equilibrados"
-    component_text = " | ".join(f"{k}: {v:+d}" for k,v in r["components"].items())
-    explanation = (f"Dados: {len(cs)} velas fechadas válidas. Última vela: {direction}.\n"
-        f"EMA9/EMA21: {diff:+.3f}%. EMA9: {e9:.5f} | EMA21: {e21:.5f} | EMA50: {e50:.5f} ({ema_read}).\n"
-        f"RSI Wilder: {rsi:.1f}.\nMACD: {macd_value:.6f} | Sinal: {macd_signal:.6f} | Histograma: {histogram:.6f}.\n"
-        f"ADX: {adx_value:.1f} ({adx_read}; mede força, não direcção) | +DI: {plus_di:.1f} | -DI: {minus_di:.1f} ({di_read}).\n"
+    ema_read = "alinhamento ascendente" if r["e9"] > r["e21"] > r["e50"] else \
+               "alinhamento descendente" if r["e9"] < r["e21"] < r["e50"] else "sem alinhamento completo"
+    adx_read = "forte" if r["adx_value"] >= 25 else "fraca" if r["adx_value"] < 20 else "intermédia"
+    di_read = "+DI acima de -DI" if r["plus_di"] > r["minus_di"] else \
+              "-DI acima de +DI" if r["minus_di"] > r["plus_di"] else "DI equilibrados"
+    components = " | ".join(f"{k}: {v:+d}" for k, v in r["components"].items())
+    report = (
+        f"Dados: {len(cs)} velas fechadas válidas. Última vela: {direction}.\n"
+        f"EMA9/EMA21: {r['diff']:+.3f}%. EMA9: {r['e9']:.5f} | EMA21: {r['e21']:.5f} | "
+        f"EMA50: {r['e50']:.5f} ({ema_read}).\n"
+        f"RSI Wilder: {r['rsi']:.1f}.\n"
+        f"MACD: {r['macd_value']:.6f} | Sinal: {r['macd_signal']:.6f} | "
+        f"Histograma: {r['histogram']:.6f}.\n"
+        f"ADX: {r['adx_value']:.1f} ({adx_read}; mede força, não direcção) | "
+        f"+DI: {r['plus_di']:.1f} | -DI: {r['minus_di']:.1f} ({di_read}).\n"
         f"Pontuação: {r['score']:+.1f}/100 | Confiança técnica: {r['confidence']:.0f}/100.\n"
         f"Alerta de vela anormal: {'SIM — decisão bloqueada para WAIT' if r['shock'] else 'não'}.\n"
-        f"Componentes: {component_text}.\nConfirmação de padrão: {r['pattern_confirmation']}.\n\n"
-        f"{pattern_text(cs)}\n\nConfiança técnica não é probabilidade de lucro. Sinais exigem validação em conta demo.")
-    return r["decision"], explanation
+        f"Componentes: {components}.\nConfirmação de padrão: {r['pattern_confirmation']}.\n\n"
+        f"{pattern_text(cs)}\n\nConfiança técnica não é probabilidade de lucro.")
+    return r["decision"], report
 
 
 def analyse_multi_timeframe(symbol):
-    """Agrega pontuações com pesos fixos; dados em falta reduzem cobertura."""
-    weights = {"H1": 0.30, "M30": 0.25, "M15": 0.20, "M5": 0.15, "M1": 0.10}
+    weights = {"H1": .30, "M30": .25, "M15": .20, "M5": .15, "M1": .10}
     order = ("H1", "M30", "M15", "M5", "M1")
     results, errors = {}, {}
-    for index, tf in enumerate(order):
+    for i, tf in enumerate(order):
         try:
-            if index: time.sleep(MULTI_REQUEST_PAUSE)
-            cs, stats = get_candle_data(symbol, tf)
-            if len(cs) < 60:
-                errors[tf] = f"histórico insuficiente ({len(cs)} velas válidas)"; continue
-            results[tf] = evaluate_snapshot(cs)
-        except Exception as exc:
-            logging.warning("Falha multitemporal %s: %s", tf, exc)
+            if i:
+                time.sleep(MULTI_REQUEST_PAUSE)
+            candles, _ = get_candle_data(symbol, tf)
+            if len(candles) < MIN_CANDLES:
+                errors[tf] = f"histórico insuficiente ({len(candles)} velas)"
+            else:
+                results[tf] = evaluate_snapshot(candles)
+        except Exception:
+            log.exception("Erro na análise multitemporal %s/%s", symbol, tf)
             errors[tf] = "consulta indisponível"
-
     if not results:
-        raise RuntimeError("Não foi possível obter dados suficientes em nenhuma temporalidade.")
+        raise RuntimeError("Sem dados suficientes em qualquer temporalidade.")
 
-    available_weight = sum(weights[tf] for tf in results)
-    weighted_score = sum(weights[tf] * results[tf]["score"] for tf in results) / available_weight
-    coverage = available_weight * 100
-    all_five = len(results) == 5
-    bullish = sum(1 for r in results.values() if r["decision"] == "RISE")
-    bearish = sum(1 for r in results.values() if r["decision"] == "FALL")
-    waiting = sum(1 for r in results.values() if r["decision"] == "WAIT")
-
-    # Exigir contexto principal (H1/M30) e cobertura completa para confiança alta.
-    higher = [results[t]["decision"] for t in ("H1", "M30") if t in results]
-    directional = [x for x in higher if x != "WAIT"]
-    same_higher = bool(directional) and len(set(directional)) == 1
+    available = sum(weights[t] for t in results)
+    score = sum(weights[t] * results[t]["score"] for t in results) / available
+    coverage = available * 100
+    bullish = sum(r["decision"] == "RISE" for r in results.values())
+    bearish = sum(r["decision"] == "FALL" for r in results.values())
+    waiting = sum(r["decision"] == "WAIT" for r in results.values())
+    higher = [results[t]["decision"] for t in ("H1", "M30") if t in results and results[t]["decision"] != "WAIT"]
+    same_higher = bool(higher) and len(set(higher)) == 1
     if coverage < 60 or not same_higher:
         decision = "WAIT"
-    elif weighted_score >= 35 and bearish <= 1:
+    elif score >= 35 and bearish <= 1:
         decision = "RISE"
-    elif weighted_score <= -35 and bullish <= 1:
+    elif score <= -35 and bullish <= 1:
         decision = "FALL"
     else:
         decision = "WAIT"
-
-    confidence = min(95.0, abs(weighted_score) * (coverage / 100.0))
-    if decision == "WAIT": confidence = min(49.0, confidence)
-    level = "ALTA" if all_five and confidence >= 65 and decision != "WAIT" else "MÉDIA" if coverage >= 80 and confidence >= 45 and decision != "WAIT" else "BAIXA"
+    confidence = min(95.0, abs(score) * available)
+    if decision == "WAIT":
+        confidence = min(49.0, confidence)
+    all_five = len(results) == 5
+    level = "ALTA" if all_five and confidence >= 65 and decision != "WAIT" else \
+            "MÉDIA" if coverage >= 80 and confidence >= 45 and decision != "WAIT" else "BAIXA"
 
     lines = [f"🧭 ANÁLISE MULTITEMPORAL — {symbol}", ""]
     for tf in order:
         r = results.get(tf)
         if not r:
             lines.append(f"{tf}: {errors.get(tf, 'sem dados')} | peso {weights[tf]*100:.0f}%")
-            continue
-        lines.append(f"{tf}: {r['decision']} | pontuação {r['score']:+.1f} | EMA9/21 {r['diff']:+.3f}% | RSI {r['rsi']:.1f} | ADX {r['adx_value']:.1f} | peso {weights[tf]*100:.0f}%")
-    lines += ["", f"Pontuação ponderada: {weighted_score:+.1f}/100.",
-        f"Cobertura: {coverage:.0f}% ({len(results)}/5 temporalidades).",
-        f"Confluência individual: {bullish} RISE | {bearish} FALL | {waiting} WAIT.",
-        f"DECISÃO AGREGADA: {decision} | Confiança técnica: {confidence:.0f}/100 | Nível: {level}."]
+        else:
+            lines.append(f"{tf}: {r['decision']} | pontuação {r['score']:+.1f} | "
+                         f"EMA9/21 {r['diff']:+.3f}% | RSI {r['rsi']:.1f} | "
+                         f"ADX {r['adx_value']:.1f} | peso {weights[tf]*100:.0f}%")
+    lines += ["", f"Pontuação ponderada: {score:+.1f}/100.",
+              f"Cobertura: {coverage:.0f}% ({len(results)}/5 temporalidades).",
+              f"Confluência: {bullish} RISE | {bearish} FALL | {waiting} WAIT.",
+              f"DECISÃO AGREGADA: {decision} | Confiança técnica: {confidence:.0f}/100 | Nível: {level}.",
+              "ADX mede força, não direcção. Confiança técnica não é probabilidade de lucro.",
+              "⚠️ Análise experimental; não é garantia de lucro. Testa em conta demo."]
     if not all_five:
-        lines.append("⚠️ Faltam temporalidades; a confiança foi reduzida e não pode ser classificada como alta.")
-    if decision == "WAIT":
-        lines.append("Sem alinhamento suficiente entre pontuação e contexto H1/M30; aguardar é a decisão prudente.")
-    lines += ["", "Pesos: H1 30% • M30 25% • M15 20% • M5 15% • M1 10%.",
-        "ADX mede força, não direcção. Padrões de velas apenas confirmam; não criam sinais isoladamente.",
-        "Confiança técnica representa concordância dos indicadores, NÃO probabilidade de lucro.",
-        "⚠️ Análise experimental; não é aconselhamento financeiro nem garantia de lucro. Testa em conta demo."]
+        lines.append("⚠️ Faltam temporalidades; cobertura incompleta.")
     return "\n".join(lines)
-
-def run_multi_analysis(chat_id, symbol):
-    send(chat_id, f"⏳ A comparar H1, M30, M15, M5 e M1 de {symbol}. As consultas serão controladas para respeitar os limites da Deriv...")
-    try:
-        report = analyse_multi_timeframe(symbol)
-        send(chat_id, "🤖 MACUMU AI TRADER\n\n" + report,
-             [[{"text":"🔄 Nova análise multitemporal", "callback_data":f"multi:{symbol}"}],
-              [{"text":"📊 Sinal individual", "callback_data":"markets:0"}],
-              [{"text":"🏠 Menu principal", "callback_data":"home"}]])
-    except Exception:
-        logging.exception("Falha na análise multitemporal")
-        send(chat_id, "Não foi possível concluir a análise multitemporal. Tenta novamente mais tarde.")
 
 
 def main_keyboard():
-    return [[{"text":"📊 OBTER SINAL","callback_data":"markets:0"}],
-            [{"text":"📈 VER MERCADOS","callback_data":"markets:0"}],
-            [{"text":"🧭 ANÁLISE MULTITEMPORAL","callback_data":"markets_multi:0"}],
-            [{"text":"ℹ️ AJUDA","callback_data":"help"}]]
+    return [[{"text": "📊 OBTER SINAL", "callback_data": "markets:0"}],
+            [{"text": "📈 VER MERCADOS", "callback_data": "markets:0"}],
+            [{"text": "🧭 ANÁLISE MULTITEMPORAL", "callback_data": "markets_multi:0"}],
+            [{"text": "ℹ️ AJUDA", "callback_data": "help"}]]
 
 
 def show_markets(chat_id, page=0, multi=False):
     available = symbols()
     if not available:
-        send(chat_id,"Não foram encontrados índices sintéticos neste momento."); return
-    pages = (len(available)+PAGE_SIZE-1)//PAGE_SIZE
-    page = max(0,min(page,pages-1))
-    selected = available[page*PAGE_SIZE:(page+1)*PAGE_SIZE]
-    keyboard = [[{"text":f"{name} ({code})"[:60],"callback_data":f"market_multi:{code}" if multi else f"market:{code}"}] for code,name in selected]
-    nav=[]
-    if page>0: nav.append({"text":"⬅️ Anterior","callback_data":f"markets_multi:{page-1}" if multi else f"markets:{page-1}"})
-    if page<pages-1: nav.append({"text":"Seguinte ➡️","callback_data":f"markets_multi:{page+1}" if multi else f"markets:{page+1}"})
-    if nav: keyboard.append(nav)
-    keyboard.append([{"text":"🏠 Menu principal","callback_data":"home"}])
-    send(chat_id,f"📈 Escolhe o índice sintético para {'análise multitemporal' if multi else 'sinal individual'}:\nPágina {page+1} de {pages} • {len(available)} mercados.",keyboard)
+        send(chat_id, "Não foram encontrados índices sintéticos neste momento.")
+        return
+    pages = (len(available) + PAGE_SIZE - 1) // PAGE_SIZE
+    page = max(0, min(int(page), pages - 1))
+    selected = available[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]
+    keyboard = [[{"text": f"{name} ({code})"[:60],
+                  "callback_data": f"market_multi:{code}" if multi else f"market:{code}"}]
+                for code, name in selected]
+    nav = []
+    if page > 0:
+        nav.append({"text": "⬅️ Anterior", "callback_data": f"markets_multi:{page-1}" if multi else f"markets:{page-1}"})
+    if page < pages - 1:
+        nav.append({"text": "Seguinte ➡️", "callback_data": f"markets_multi:{page+1}" if multi else f"markets:{page+1}"})
+    if nav:
+        keyboard.append(nav)
+    keyboard.append([{"text": "🏠 Menu principal", "callback_data": "home"}])
+    send(chat_id, f"📈 Escolhe o índice sintético:\nPágina {page+1} de {pages} • {len(available)} mercados.", keyboard)
 
 
-def show_timeframes(chat_id,symbol):
-    keyboard=[[{"text":tf,"callback_data":f"time:{symbol}:{tf}"} for tf in TIMEFRAMES[:3]],
-              [{"text":tf,"callback_data":f"time:{symbol}:{tf}"} for tf in TIMEFRAMES[3:]],
-              [{"text":"🔙 Voltar aos mercados","callback_data":"markets:0"}]]
-    send(chat_id,f"Mercado seleccionado: {symbol}\nEscolhe a temporalidade:",keyboard)
+def show_timeframes(chat_id, symbol):
+    keyboard = [[{"text": tf, "callback_data": f"time:{symbol}:{tf}"} for tf in TIMEFRAMES[:3]],
+                [{"text": tf, "callback_data": f"time:{symbol}:{tf}"} for tf in TIMEFRAMES[3:]],
+                [{"text": "🔙 Voltar aos mercados", "callback_data": "markets:0"}]]
+    send(chat_id, f"Mercado seleccionado: {symbol}\nEscolhe a temporalidade:", keyboard)
 
 
-def run_analysis(chat_id,symbol,timeframe):
-    send(chat_id,f"⏳ A analisar {symbol} em {timeframe}. Aguarda...")
+def run_analysis(chat_id, symbol, timeframe):
+    send(chat_id, f"⏳ A analisar {symbol} em {timeframe}. Aguarda...")
     try:
-        decision, explanation = analyse(symbol,timeframe)
-        send(chat_id,"🤖 MACUMU AI TRADER\n\n"+f"Mercado: {symbol}\nTemporalidade: {timeframe}\nDecisão: {decision}\n\n{explanation}\n\n"
-            "⚠️ Análise experimental; não é aconselhamento financeiro nem garantia de lucro. Testa em conta demo.",
-            [[{"text":"🔄 Novo sinal","callback_data":"markets:0"}],[{"text":"🏠 Menu principal","callback_data":"home"}]])
+        decision, explanation = analyse(symbol, timeframe)
+        send(chat_id, f"🤖 MACUMU AI TRADER\n\nMercado: {symbol}\nTemporalidade: {timeframe}\n"
+                       f"Decisão: {decision}\n\n{explanation}\n\n"
+                       "⚠️ Análise experimental; não é aconselhamento financeiro nem garantia de lucro. Testa em conta demo.",
+             [[{"text": "🔄 Novo sinal", "callback_data": "markets:0"}],
+              [{"text": "🏠 Menu principal", "callback_data": "home"}]])
     except Exception:
-        logging.exception("Falha na análise")
-        send(chat_id,"Não foi possível concluir a análise. Verifica os dados e tenta novamente.")
+        log.exception("Falha na análise individual.")
+        send(chat_id, "Não foi possível concluir a análise. Tenta novamente mais tarde.")
+
+
+def run_multi_analysis(chat_id, symbol):
+    send(chat_id, f"⏳ A comparar H1, M30, M15 e M1 de {symbol}. As consultas serão controladas...")
+    try:
+        report = analyse_multi_timeframe(symbol)
+        send(chat_id, "🤖 MACUMU AI TRADER\n\n" + report,
+             [[{"text": "🔄 Nova análise multitemporal", "callback_data": f"multi:{symbol}"}],
+              [{"text": "📊 Sinal individual", "callback_data": "markets:0"}],
+              [{"text": "🏠 Menu principal", "callback_data": "home"}]])
+    except Exception:
+        log.exception("Falha na análise multitemporal.")
+        send(chat_id, "Não foi possível concluir a análise multitemporal. Tenta novamente mais tarde.")
+
+
+def candle_diagnostic(symbol, timeframe):
+    candles, st = get_candle_data(symbol, timeframe)
+    lines = [f"🔎 DIAGNÓSTICO — {symbol}/{timeframe}",
+             f"Recebidas: {st['received']} | Fechadas válidas: {st['closed_valid']}",
+             f"Abertas excluídas: {st['open_excluded']} | Inválidas: {st['invalid']} | Duplicadas: {st['duplicates']}"]
+    if candles:
+        c = candles[-1]
+        opened = datetime.fromtimestamp(c["epoch"], timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        closed = datetime.fromtimestamp(c["epoch"] + st["granularity"], timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        lines += ["", f"Última vela fechada: {opened} → {closed}",
+                  f"O:{c['open']} H:{c['high']} L:{c['low']} C:{c['close']}",
+                  pattern_text(candles), "Últimas três velas:"]
+        for x in candles[-3:]:
+            stamp = datetime.fromtimestamp(x["epoch"], timezone.utc).strftime("%H:%M:%S UTC")
+            lines.append(f"{stamp} | O:{x['open']} H:{x['high']} L:{x['low']} C:{x['close']}")
+    else:
+        lines.append("Nenhuma vela fechada válida.")
+    return "\n".join(lines)
 
 
 def handle_message(message):
-    chat_id=message.get("chat",{}).get("id")
-    txt=(message.get("text") or "").strip()
-    if not chat_id or not txt: return
-    cmd=txt.split()[0].split("@")[0].lower()
-    if cmd=="/start":
-        send(chat_id,"🤖 MACUMU AI TRADER\n\nBem-vindo! Escolhe OBTER SINAL.\nComandos: /diagnostico R_100 M15 | /padroes R_100 M5 | /multi R_100",main_keyboard())
-    elif cmd=="/help":
-        send(chat_id,"Escolhe OBTER SINAL para um período ou ANÁLISE MULTITEMPORAL para comparar os cinco.\nRISE = subida; FALL = descida; WAIT = aguardar.\n/diagnostico R_100 M15\n/padroes R_100 M5\nA decisão combina EMA, RSI, MACD, DI e contexto de tendência; ADX mede apenas força.",main_keyboard())
-    elif cmd=="/multi":
-        p=txt.split()
-        if len(p)!=2: send(chat_id,"Formato: /multi R_100")
-        else: run_multi_analysis(chat_id,p[1].upper())
-    elif cmd=="/markets":
-        try: show_markets(chat_id)
-        except Exception:
-            logging.exception("Erro ao consultar mercados"); send(chat_id,"Não foi possível consultar os mercados.")
-    elif cmd in ("/diagnostico","/diagnóstico","/padroes","/padrões"):
-        p=txt.split()
-        if len(p)!=3 or p[2].upper() not in TIMEFRAMES:
-            send(chat_id,"Formato: /diagnostico R_100 M15 ou /padroes R_100 M5"); return
-        try:
-            symbol,tf=p[1].upper(),p[2].upper()
-            if cmd in ("/diagnostico","/diagnóstico"): send(chat_id,candle_diagnostic(symbol,tf))
-            else:
-                cs,st=get_candle_data(symbol,tf)
-                send(chat_id,f"🕯️ PADRÕES — {symbol} / {tf}\nVelas fechadas válidas: {st['closed_valid']}\n\n{pattern_text(cs)}\n\nOs padrões são heurísticos, precisam de contexto e não alteram os sinais.")
-        except Exception:
-            logging.exception("Erro no diagnóstico de padrões"); send(chat_id,"Não foi possível concluir o diagnóstico. Tenta novamente.")
-    elif cmd=="/signals":
-        p=txt.split()
-        if len(p)!=3 or p[2].upper() not in TIMEFRAMES: send(chat_id,"Formato: /signals R_100 M1")
-        else: run_analysis(chat_id,p[1].upper(),p[2].upper())
-    else: send(chat_id,"Usa os botões abaixo para obter um sinal.",main_keyboard())
+    chat_id = message.get("chat", {}).get("id")
+    txt = (message.get("text") or "").strip()
+    if not chat_id or not txt:
+        return
+    cmd = txt.split()[0].split("@")[0].lower()
+    parts = txt.split()
+    if cmd == "/start":
+        send(chat_id, "🤖 MACUMU AI TRADER\n\nBem-vindo! Escolhe OBTER SINAL.\n"
+                      "Comandos: /diagnostico R_100 M15 | /padroes R_100 M5 | /multi R_100", main_keyboard())
+    elif cmd in ("/help", "/ajuda"):
+        send(chat_id, "Escolhe OBTER SINAL para um período ou ANÁLISE MULTITEMPORAL.\n"
+                      "RISE = subida; FALL = descida; WAIT = aguardar.\n"
+                      "/diagnostico R_100 M15\n/padroes R_100 M5\n"
+                      "A análise combina EMA, RSI, MACD e DI; ADX mede força.", main_keyboard())
+    elif cmd == "/multi":
+        if len(parts) != 2:
+            send(chat_id, "Formato: /multi R_100")
+        else:
+            run_multi_analysis(chat_id, parts[1].upper())
+    elif cmd == "/markets":
+        show_markets(chat_id)
+    elif cmd in ("/diagnostico", "/diagnóstico", "/padroes", "/padrões"):
+        if len(parts) != 3 or parts[2].upper() not in TIMEFRAMES:
+            send(chat_id, "Formato: /diagnostico R_100 M15 ou /padroes R_100 M5")
+        else:
+            symbol, tf = parts[1].upper(), parts[2].upper()
+            try:
+                if cmd in ("/diagnostico", "/diagnóstico"):
+                    send(chat_id, candle_diagnostic(symbol, tf))
+                else:
+                    candles, st = get_candle_data(symbol, tf)
+                    send(chat_id, f"🕯️ PADRÕES — {symbol}/{tf}\nVelas válidas: {st['closed_valid']}\n\n"
+                                  f"{pattern_text(candles)}\n\nOs padrões são heurísticos e não alteram sinais isoladamente.")
+            except Exception:
+                log.exception("Erro no comando de diagnóstico.")
+                send(chat_id, "Não foi possível concluir o diagnóstico. Tenta novamente.")
+    elif cmd in ("/signals", "/sinal"):
+        if len(parts) != 3 or parts[2].upper() not in TIMEFRAMES:
+            send(chat_id, "Formato: /signals R_100 M1")
+        else:
+            run_analysis(chat_id, parts[1].upper(), parts[2].upper())
+    else:
+        send(chat_id, "Usa os botões abaixo para obter um sinal.", main_keyboard())
 
 
 def handle_callback(callback):
-    cid=callback.get("id"); data=callback.get("data",""); chat_id=callback.get("message",{}).get("chat",{}).get("id")
-    if not cid or not chat_id: return
-    answer_callback(cid)
+    callback_id = callback.get("id")
+    data = callback.get("data", "")
+    chat_id = callback.get("message", {}).get("chat", {}).get("id")
+    if not callback_id or not chat_id:
+        return
+    answer_callback(callback_id)
     try:
-        if data=="home": send(chat_id,"🤖 MACUMU AI TRADER\n\nO que pretendes fazer?",main_keyboard())
-        elif data=="help": send(chat_id,"1. Clica OBTER SINAL. 2. Escolhe o índice. 3. Escolhe a temporalidade.\nA decisão combina vários indicadores; ADX mede apenas força.",main_keyboard())
-        elif data.startswith("markets_multi:"): show_markets(chat_id,int(data.split(":",1)[1]),multi=True)
-        elif data.startswith("markets:"): show_markets(chat_id,int(data.split(":",1)[1]))
-        elif data.startswith("market_multi:"): run_multi_analysis(chat_id,data.split(":",1)[1])
-        elif data.startswith("multi:"): run_multi_analysis(chat_id,data.split(":",1)[1])
-        elif data.startswith("market:"): show_timeframes(chat_id,data.split(":",1)[1])
+        if data == "home":
+            send(chat_id, "🤖 MACUMU AI TRADER\n\nO que pretendes fazer?", main_keyboard())
+        elif data == "help":
+            send(chat_id, "1. Clica OBTER SINAL. 2. Escolhe o índice. 3. Escolhe a temporalidade.\n"
+                          "ADX mede força, não direcção.", main_keyboard())
+        elif data.startswith("markets_multi:"):
+            show_markets(chat_id, int(data.split(":", 1)[1]), True)
+        elif data.startswith("markets:"):
+            show_markets(chat_id, int(data.split(":", 1)[1]))
+        elif data.startswith("market_multi:"):
+            run_multi_analysis(chat_id, data.split(":", 1)[1])
+        elif data.startswith("multi:"):
+            run_multi_analysis(chat_id, data.split(":", 1)[1])
+        elif data.startswith("market:"):
+            show_timeframes(chat_id, data.split(":", 1)[1])
         elif data.startswith("time:"):
-            _,symbol,tf=data.split(":")
-            if tf not in TIMEFRAMES: send(chat_id,"Temporalidade inválida.",main_keyboard())
-            else: run_analysis(chat_id,symbol,tf)
-        else: send(chat_id,"Opção não reconhecida.",main_keyboard())
+            _, symbol, tf = data.split(":")
+            if tf not in TIMEFRAMES:
+                send(chat_id, "Temporalidade inválida.", main_keyboard())
+            else:
+                run_analysis(chat_id, symbol, tf)
+        else:
+            send(chat_id, "Opção não reconhecida.", main_keyboard())
     except Exception:
-        logging.exception("Erro ao processar botão"); send(chat_id,"Ocorreu um erro ao processar a opção. Tenta novamente.",main_keyboard())
+        log.exception("Erro ao processar botão.")
+        send(chat_id, "Ocorreu um erro ao processar a opção. Tenta novamente.", main_keyboard())
+
+
+def remember_update(update_id):
+    """Deduplicação em memória, limitada para evitar crescimento sem fim."""
+    if update_id is None:
+        return False
+    with STATE_LOCK:
+        if update_id in SEEN_UPDATES:
+            return True
+        SEEN_UPDATES[update_id] = time.time()
+        while len(SEEN_UPDATES) > DEDUP_SIZE:
+            SEEN_UPDATES.popitem(last=False)
+    return False
+
+
+def process_update(update):
+    global LAST_UPDATE_AT, LAST_UPDATE_ERROR
+    try:
+        message = update.get("message") or update.get("edited_message")
+        callback = update.get("callback_query")
+        if message:
+            handle_message(message)
+        elif callback:
+            handle_callback(callback)
+        LAST_UPDATE_ERROR = None
+    except Exception as exc:
+        LAST_UPDATE_ERROR = type(exc).__name__
+        log.exception("Falha ao processar update Telegram.")
+    finally:
+        LAST_UPDATE_AT = int(time.time())
+
+
+def worker_loop():
+    log.info("Worker de actualizações iniciado.")
+    while not STOP_EVENT.is_set():
+        try:
+            update = UPDATE_QUEUE.get(timeout=1)
+        except queue.Empty:
+            continue
+        try:
+            process_update(update)
+        finally:
+            UPDATE_QUEUE.task_done()
+
+
+def start_worker():
+    global WORKER_THREAD
+    if WORKER_THREAD and WORKER_THREAD.is_alive():
+        return
+    STOP_EVENT.clear()
+    WORKER_THREAD = threading.Thread(target=worker_loop, name="telegram-update-worker", daemon=True)
+    WORKER_THREAD.start()
 
 
 @app.get("/")
-def home(): return jsonify(service="MACUMU AI TRADER",status="online")
+def home():
+    return jsonify(service="MACUMU AI TRADER", status="online")
+
 
 @app.get("/health")
-def health(): return jsonify(status="ok")
+def health():
+    alive = bool(WORKER_THREAD and WORKER_THREAD.is_alive())
+    status = "ok" if alive else "degraded"
+    return jsonify(status=status, worker_alive=alive,
+                   queue_size=UPDATE_QUEUE.qsize(), queue_capacity=QUEUE_SIZE), (200 if alive else 503)
+
 
 @app.post("/telegram-webhook")
 def webhook():
-    if SECRET and request.headers.get("X-Telegram-Bot-Api-Secret-Token","")!=SECRET: return "forbidden",403
-    update=request.get_json(silent=True) or {}
-    message=update.get("message") or update.get("edited_message")
-    callback=update.get("callback_query")
+    if SECRET and request.headers.get("X-Telegram-Bot-Api-Secret-Token", "") != SECRET:
+        return jsonify(ok=False, error="forbidden"), 403
+    update = request.get_json(silent=True)
+    if not isinstance(update, dict):
+        return jsonify(ok=False, error="invalid_json"), 400
+    update_id = update.get("update_id")
+    if remember_update(update_id):
+        return jsonify(ok=True, duplicate=True), 200
     try:
-        if message: handle_message(message)
-        elif callback: handle_callback(callback)
-    except Exception: logging.exception("Erro ao processar actualização Telegram")
-    return jsonify(ok=True)
+        UPDATE_QUEUE.put_nowait(update)
+    except queue.Full:
+        # 503 solicita ao Telegram que tente entregar novamente.
+        with STATE_LOCK:
+            if update_id is not None:
+                SEEN_UPDATES.pop(update_id, None)
+        log.error("Fila cheia; update rejeitado para nova tentativa do Telegram.")
+        return jsonify(ok=False, error="queue_full"), 503
+    return jsonify(ok=True, queued=True), 200
 
 
 def register_webhook():
-    if TOKEN and PUBLIC:
+    global WEBHOOK_REGISTERED
+    if not TOKEN or not PUBLIC:
+        log.warning("TELEGRAM_BOT_TOKEN ou RENDER_EXTERNAL_URL em falta; webhook não registado.")
+        return
+    with WEBHOOK_LOCK:
+        if WEBHOOK_REGISTERED:
+            return
+        payload = {"url": PUBLIC.rstrip("/") + "/telegram-webhook",
+                   "allowed_updates": ["message", "edited_message", "callback_query"]}
+        if SECRET:
+            payload["secret_token"] = SECRET
         try:
-            payload={"url":PUBLIC.rstrip("/")+"/telegram-webhook","allowed_updates":["message","edited_message","callback_query"]}
-            if SECRET: payload["secret_token"]=SECRET
-            tg("setWebhook",payload); logging.info("Webhook Telegram registado.")
-        except Exception: logging.exception("Falha ao registar webhook.")
-    else: logging.warning("Token Telegram ou URL pública do Render em falta.")
+            tg("setWebhook", payload)
+            WEBHOOK_REGISTERED = True
+            log.info("Webhook Telegram registado.")
+        except Exception:
+            log.exception("Falha ao registar webhook.")
 
-register_webhook()
+
+# Inicia worker em cada processo. Configure Gunicorn com --workers 1:
+# a fila e a deduplicação são locais à memória deste processo.
+start_worker()
+if os.getenv("REGISTER_WEBHOOK_ON_START", "1").strip() == "1":
+    register_webhook()
