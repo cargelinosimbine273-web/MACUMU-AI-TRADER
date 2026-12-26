@@ -1,34 +1,17 @@
-# MACUMU AI TRADER — Fase 1 (correcção de diagnóstico Telegram)
+# MACUMU AI TRADER — Fase 1 + análise de estrutura e FVG
 
-Pacote preparado para o serviço Render existente. Mantém a lógica de análise Deriv, indicadores, cache e botões; acrescenta registos claros para descobrir por que razão o Telegram não responde e expõe o estado do worker em `/health`.
+## Publicação
+1. Substitua os ficheiros do repositório pelos ficheiros desta pasta.
+2. No Render, mantenha o serviço ligado ao mesmo repositório e aguarde o deploy.
+3. Preserve as variáveis `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET` e `RENDER_EXTERNAL_URL`.
+4. Use apenas um worker Gunicorn: a fila/cache são em memória.
 
-## Ficheiros
-- `bot.py` — aplicação Flask, webhook Telegram, worker e análise Deriv.
-- `requirements.txt` — dependências fixadas.
-- `render.yaml` — configuração de referência do serviço gratuito Render.
+## Novidades analíticas
+- Estrutura HH/HL e LH/LL com pivôs confirmados (2 velas à esquerda e 2 à direita).
+- Detecção de FVG de três velas em velas fechadas.
+- Estrutura acrescenta no máximo ±10 pontos brutos e FVG ±5, antes do factor ADX.
+- Relatórios individuais e multitemporais passam a mostrar estas leituras.
+- Erros HTTP da API Telegram mostram a descrição devolvida, sem expor o token.
 
-## Variáveis necessárias no Render
-Configurar em Environment (não colocar valores no GitHub):
-- `TELEGRAM_BOT_TOKEN` — token do BotFather.
-- `RENDER_EXTERNAL_URL` — URL pública do serviço Render (por exemplo, `https://macumu-ai-trader.onrender.com`). O Render normalmente fornece esta variável automaticamente nos serviços web.
-- `TELEGRAM_WEBHOOK_SECRET` — opcional; se estiver configurada, o webhook valida o cabeçalho secreto.
-- `REGISTER_WEBHOOK_ON_START=1`
-- `LOG_LEVEL=INFO`
-
-## Comando de arranque
-`gunicorn --workers 1 --threads 4 --timeout 120 bot:app`
-
-É obrigatório manter **1 worker** porque a fila, a cache e a deduplicação estão em memória.
-
-## Verificação depois do deploy
-1. Abrir `https://macumu-ai-trader.onrender.com/health`.
-2. O resultado deve indicar `status: ok`, `worker_alive: true`, `telegram_token_configured: true`, `render_external_url_configured: true` e `webhook_registered: true`.
-3. Enviar `/start` ao bot no Telegram.
-4. Em Render → Logs, procurar `Webhook recebeu update`, `Worker retirou update`, `Update recebido` e `Mensagem Telegram enviada com sucesso`.
-
-Se o Telegram recusar a mensagem, o log agora mostra o código HTTP e a descrição devolvida pela API, sem expor o token.
-
-## Importante
-O Shell mostrado no painel Render não é necessário para este procedimento e não está disponível no plano Free. Não faça upgrade nem introduza comandos no Shell. Este ZIP é para substituir os ficheiros do projecto no repositório e deixar o Render fazer o deploy normal.
-
-Os sinais são experimentais; não representam garantia nem probabilidade de lucro. Testar em conta demo.
+## Limitações importantes
+Esta é uma estratégia experimental, não validada como preditor de rentabilidade. FVG e estrutura são heurísticas simplificadas; devem ser avaliadas em backtest e conta demo. A confiança técnica não é probabilidade de lucro. Não foram adicionadas garantias de sinal nem removidos critérios WAIT.
